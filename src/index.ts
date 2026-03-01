@@ -99,13 +99,46 @@ export async function sendNotificationsJob() {
 
     if (unnotifiedItems.length > 0) {
       logger.info({ count: unnotifiedItems.length }, "Sending notifications...");
-      for (const { item, feedName } of unnotifiedItems) {
+
+      const groupedByFeed = unnotifiedItems.reduce((acc, curr) => {
+        if (!acc[curr.feedName]) {
+          acc[curr.feedName] = [];
+        }
+        acc[curr.feedName].push(curr.item);
+        return acc;
+      }, {} as Record<string, typeof unnotifiedItems[0]["item"][]>);
+
+      for (const [feedName, items] of Object.entries(groupedByFeed)) {
         try {
-          const message = `<b>New GitHub Activity: ${feedName}</b>\n\n<b>Title:</b> <a href="${item.link}">${item.title}</a>\n\n<b>Summary:</b> ${item.summary}`;
-          await sendNotification(message);
-          await db.update(feedItems).set({ notified: true }).where(eq(feedItems.id, item.id));
+          const messagesToSend: { text: string; itemIds: (typeof items)[0]["id"][] }[] = [];
+          let currentChunk = `<b>New GitHub Activity: ${feedName}</b>\n\n`;
+          let currentItemIds: (typeof items)[0]["id"][] = [];
+
+          for (const item of items) {
+            const itemText = `• <a href="${item.link}">${item.title}</a>\n  ${item.summary}\n\n`;
+
+            // Telegram has a 4096 char limit, safe chunking size is ~4000
+            if (currentChunk.length + itemText.length > 4000 && currentItemIds.length > 0) {
+              messagesToSend.push({ text: currentChunk, itemIds: currentItemIds });
+
+              currentChunk = `<b>New GitHub Activity: ${feedName} (cont.)</b>\n\n` + itemText;
+              currentItemIds = [item.id];
+            } else {
+              currentChunk += itemText;
+              currentItemIds.push(item.id);
+            }
+          }
+
+          if (currentItemIds.length > 0) {
+            messagesToSend.push({ text: currentChunk, itemIds: currentItemIds });
+          }
+
+          for (const message of messagesToSend) {
+            await sendNotification(message.text);
+            await db.update(feedItems).set({ notified: true }).where(inArray(feedItems.id, message.itemIds));
+          }
         } catch (error) {
-          logger.error({ err: error, itemId: item.id }, "Failed to notify for item");
+          logger.error({ err: error, feedName }, "Failed to notify for feed");
         }
       }
     }
